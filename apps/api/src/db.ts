@@ -9,7 +9,10 @@ export type Tx = pg.PoolClient;
 export type Queryable = Pick<pg.Pool, "query"> | pg.PoolClient;
 
 export function connect(url = process.env.DATABASE_URL ?? "postgres://suncma:suncma@localhost:5432/suncma"): Db {
-  return new pg.Pool({ connectionString: url, max: 10 });
+  const pool = new pg.Pool({ connectionString: url, max: 10 });
+  // A database restart drops idle connections. Without a listener that would stop the whole server.
+  pool.on("error", (e) => console.error("Idle database connection lost:", e.message));
+  return pool;
 }
 
 export async function rows<T>(db: Queryable, sql: string, params: unknown[] = []): Promise<T[]> {

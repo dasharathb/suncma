@@ -7,7 +7,7 @@ import {
   AdjustBody, CheckInBody, ClosePeriodBody, CreditBody, DebitBody, LoginBody, OpenPeriodBody, PlayerBody, PlayerStatusBody,
   REPORT_TYPES, ReverseBody, SaveScanBody, type ScanDraft, VoidBody, WinSlipBody,
 } from "@suncma/shared";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import { authenticate, checkPin, hashSecret, login, logout, requireManager, type Staff } from "./auth.ts";
 import { type Db, one, rows } from "./db.ts";
@@ -23,6 +23,12 @@ declare module "fastify" {
 
 const Id = z.object({ id: z.coerce.number().int().positive().max(2 ** 31 - 1) });
 const Search = z.object({ q: z.string().trim().max(100).default(""), status: z.string().max(20).optional() });
+
+/** Hosts behind a CDN pass the visitor's address in a header the CDN sets itself. Without one, this is the connection's address. */
+const visitorAddress = (req: FastifyRequest): string => {
+  const header = process.env.CLIENT_IP_HEADER && req.headers[process.env.CLIENT_IP_HEADER.toLowerCase()];
+  return typeof header === "string" && header ? header : req.ip;
+};
 
 export async function buildApp(db: Db, opts: { webDir?: string; corsOrigins?: string[]; logger?: boolean } = {}): Promise<FastifyInstance> {
   const app = Fastify({ logger: opts.logger ?? false, bodyLimit: 1_000_000, trustProxy: process.env.TRUST_PROXY === "true" });
@@ -59,7 +65,7 @@ export async function buildApp(db: Db, opts: { webDir?: string; corsOrigins?: st
 
   app.get("/api/health", async () => { await one(db, "SELECT 1"); return { ok: true }; });
 
-  app.post("/api/auth/login", { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } }, async (req) => {
+  app.post("/api/auth/login", { config: { rateLimit: { max: 10, timeWindow: "1 minute", keyGenerator: visitorAddress } } }, async (req) => {
     const b = LoginBody.parse(req.body);
     return { token: await login(db, b.username, b.password) };
   });

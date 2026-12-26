@@ -19,7 +19,7 @@ describe("receipt parser", () => {
     const r = parseReceipt(["Dailies", "< 1>", "Credits In = 10.00", "Total Paid = 5.00", "~~", "Credits In = 20.00", "Total Paid = #"].map((t) => line(t)));
     expect(r.kind).toBe("dailies");
     expect(r.readings).toHaveLength(2);
-    expect(r.readings[1]).toMatchObject({ number: 2, cashIn: { cents: 2000, confidence: 50 }, totalOut: { cents: 0, confidence: 0 } });
+    expect(r.readings[1]).toMatchObject({ number: 2, cashIn: { cents: 2000, confidence: 50 }, totalOut: { cents: null, confidence: 0 } });
   });
 
   test("win slip", () => {

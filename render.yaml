@@ -1,0 +1,34 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+# Steps and costs are in DEPLOY.md.
+services:
+  - type: web
+    name: suncma
+    runtime: docker
+    plan: 0.5c-512mb
+    region: virginia # can't be changed later; keep it the same as the database's
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase: { name: suncma-db, property: connectionString }
+      # Render serves every site through Cloudflare, which sets this header. The sign-in limit uses it to tell visitors apart.
+      - key: CLIENT_IP_HEADER
+        value: CF-Connecting-IP
+      # Render asks for these once, when the Blueprint is first created. They make the store and its manager on the first start.
+      - { key: SETUP_STORE_NAME, sync: false }
+      - { key: SETUP_TIMEZONE, sync: false }
+      - { key: SETUP_MACHINES, sync: false }
+      - { key: SETUP_USERNAME, sync: false }
+      - { key: SETUP_FIRST_NAME, sync: false }
+      - { key: SETUP_LAST_NAME, sync: false }
+      - { key: SETUP_PASSWORD, sync: false }
+      - { key: SETUP_PIN, sync: false }
+
+databases:
+  - name: suncma-db
+    plan: 0.1c-256mb
+    region: virginia
+    postgresMajorVersion: "17"
+    diskSizeGB: 1 # can grow, never shrink
+    storageAutoscalingEnabled: true
+    ipAllowList: [] # only the app can reach it, not the internet

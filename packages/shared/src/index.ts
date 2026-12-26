@@ -159,7 +159,8 @@ export interface BookkeepingRow {
 }
 export interface BookkeepingReport { type: ReportType; from: string; to: string; period: string | null; rows: BookkeepingRow[]; total: BookkeepingRow }
 
-export interface DetectedValue { cents: number; confidence: number }
+/** `cents` is null when the amount could not be read, so it must be typed in before saving. */
+export interface DetectedValue { cents: number | null; confidence: number }
 export interface DetectedReading {
   number: number; cashIn: DetectedValue; match: DetectedValue; remoteIn: DetectedValue; totalOut: DetectedValue; remoteOut: DetectedValue;
 }

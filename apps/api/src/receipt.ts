@@ -49,7 +49,7 @@ export function parseReceipt(lines: OcrLine[]): DetectedReceipt {
   let expectTotal = 0;
   let kind: DetectedReceipt["kind"] = "bookkeeping";
   let recognised = 40; // what we report when no title was found
-  const missing: DetectedValue = { cents: 0, confidence: 0 };
+  const missing: DetectedValue = { cents: null, confidence: 0 };
   const optional: DetectedValue = { cents: 0, confidence: 100 };
 
   const finish = () => {

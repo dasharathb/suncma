@@ -110,6 +110,7 @@ function ReviewStep({ d, r, setR, photo, onRetake, onSaved }: { d: ScanDraft; r:
   const edit = (key: number, change: (l: Line) => Line) => setR({ ...r, lines: r.lines.map((l) => (l.key === key ? change(l) : l)) });
   // Extra columns only appear when the receipt has them.
   const columns = COLUMNS.filter(([c, , always]) => always || r.lines.some((l) => l.values[c]));
+  const blank = r.lines.some((l) => Object.values(l.values).some((v) => v === null));
   const unsure = r.lines.reduce((n, l) => n + l.unsure.size, 0);
   const out = sum(r.lines, ["totalOut"]);
   const printed = d.detected.printedTotalCents;
@@ -147,6 +148,7 @@ function ReviewStep({ d, r, setR, photo, onRetake, onSaved }: { d: ScanDraft; r:
           </table></div>
           <div><Button icon={Plus} onClick={() => setR({ ...r, lines: [...r.lines, { key: nextKey++, number: String(Math.max(0, ...numbers) + 1), values: { cashIn: 0, match: 0, remoteIn: 0, totalOut: 0, remoteOut: 0 }, unsure: new Set() }] })}>Add machine</Button></div>
           {printed !== null && printed !== out && <Notice kind="warn">The receipt prints {formatMoney(printed)} as the total paid, but these rows add up to {formatMoney(out)}. Check for a misread or missing machine.</Notice>}
+          {blank && <Notice kind="warn">Blank amounts could not be read. Type them from the receipt, or retake the photo closer up, before saving.</Notice>}
           {unsure > 0 && <Notice kind="warn">{unsure} {unsure === 1 ? "value needs" : "values need"} review (hard to read). Correct anything that differs from the receipt.</Notice>}
           {numbers.some(isNew) && <Notice kind="warn">Rows marked New are machines this store doesn't have yet. Saving adds them.</Notice>}
           <ErrorNotice error={save.error} />

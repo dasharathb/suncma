@@ -30,7 +30,11 @@ MANAGER_PASSWORD='…' MANAGER_PIN='….' npm run create-store -w @suncma/api --
   --timezone America/New_York --machines "Atlas,Nova,Orbit"
 ```
 
-Before real use: put HTTPS in front, set your own database password, and back the database up.
+### Put it online
+
+[DEPLOY.md](DEPLOY.md) has the steps for Render, using the settings in `render.yaml`.
+
+On any other host: put HTTPS in front, set your own database password, and back the database up.
 
 ## Android and iOS
 
