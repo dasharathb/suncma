@@ -1,0 +1,29 @@
+{
+  "name": "suncma",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev:api & npm run dev:app & wait",
+    "dev:api": "npm run dev -w @suncma/api",
+    "dev:app": "npm run dev -w @suncma/app",
+    "db:up": "docker compose up -d db",
+    "db:migrate": "npm run migrate -w @suncma/api",
+    "db:seed": "npm run seed -w @suncma/api",
+    "db:reset": "npm run reset -w @suncma/api",
+    "build": "npm run build -w @suncma/app && npm run build -w @suncma/api",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test -w @suncma/api",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1"
+  }
+}
