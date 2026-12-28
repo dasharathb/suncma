@@ -267,32 +267,58 @@ export async function scanList(db: Queryable, storeId: number, f: { periodId?: n
 const NUMBERS = ["cashIn", "match", "remoteIn", "totalIn", "totalOut", "remoteOut", "lottery", "giftCard", "inStore", "replay", "notRedeemed"] as const;
 
 export async function bookkeeping(db: Queryable, storeId: number, type: ReportType, from: Date, to: Date): Promise<BookkeepingReport> {
-  const found = await rows<{ number: number; name: string } & Record<(typeof NUMBERS)[number], number>>(db,
+  const found = await rows<{ machineId: number; remoteFromId: number | null; number: number; name: string } & Record<(typeof NUMBERS)[number], number>>(db,
     `WITH latest AS (
-       SELECT DISTINCT ON (s.period_id, r.machine_id) r.*
+       SELECT DISTINCT ON (s.period_id, r.machine_id) r.*, s.period_id, s.reported_at
        FROM machine_readings r JOIN scans s ON s.id = r.scan_id
        WHERE s.store_id = $1 AND s.status = 'saved' AND s.kind = $2 AND s.reported_at BETWEEN $3 AND $4
        ORDER BY s.period_id, r.machine_id, s.reported_at DESC, s.id DESC
      ), readings AS (
        SELECT machine_id, SUM(cash_in_cents) AS cash_in, SUM(match_cents) AS match, SUM(remote_in_cents) AS remote_in,
               SUM(total_out_cents) AS total_out, SUM(remote_out_cents) AS remote_out FROM latest GROUP BY machine_id
+     ), edits AS (
+       SELECT * FROM report_edits WHERE store_id = $1 AND kind = $2 AND at BETWEEN $3 AND $4
+     ), edited AS (
+       SELECT e.machine_id,
+              -- Receipts show running totals, so a later one that prints remote in already includes what was typed before it.
+              SUM(e.amount_cents) FILTER (WHERE e.field = 'remote_in' AND NOT EXISTS (SELECT 1 FROM latest l
+                WHERE l.machine_id = e.machine_id AND l.period_id = e.period_id AND l.reported_at > e.at AND l.remote_in_cents > 0)) AS remote_in,
+              SUM(e.amount_cents) FILTER (WHERE e.field = 'lottery') AS lottery,
+              SUM(e.amount_cents) FILTER (WHERE e.field = 'gift_card') AS gift_card,
+              SUM(e.amount_cents) FILTER (WHERE e.field = 'replay') AS replay
+       FROM edits e GROUP BY e.machine_id
+     ), links AS (
+       SELECT machine_id, period_id, for_machine_id, SUM(amount_cents)::integer AS amount FROM edits
+       WHERE field = 'linked_replay' GROUP BY machine_id, period_id, for_machine_id HAVING SUM(amount_cents) <> 0
+     ), sources AS (
+       SELECT for_machine_id, MIN(machine_id) AS machine_id FROM links GROUP BY for_machine_id HAVING COUNT(DISTINCT machine_id) = 1
+     ), replayed AS (
+       -- A replay taken from the wallet and its remote in are the same money, so linked remote ins replace the ledger's figure.
+       SELECT machine_id, SUM(amount) AS amount FROM (
+         SELECT l.machine_id, a.amount_cents AS amount
+         FROM redemption_allocations a JOIN wallet_transactions t ON t.id = a.tx_id JOIN credit_lots l ON l.credit_tx_id = a.credit_tx_id
+         WHERE t.store_id = $1 AND t.created_at BETWEEN $3 AND $4 AND a.category = 'replay'
+           AND NOT EXISTS (SELECT 1 FROM links k WHERE k.machine_id = l.machine_id AND k.period_id = t.period_id)
+         UNION ALL SELECT machine_id, amount FROM links) x GROUP BY machine_id
      ), redeemed AS (
        SELECT l.machine_id,
               SUM(a.amount_cents) FILTER (WHERE a.category = 'lottery') AS lottery,
               SUM(a.amount_cents) FILTER (WHERE a.category = 'gift_card') AS gift_card,
-              SUM(a.amount_cents) FILTER (WHERE a.category = 'in_store') AS in_store,
-              SUM(a.amount_cents) FILTER (WHERE a.category = 'replay') AS replay
+              SUM(a.amount_cents) FILTER (WHERE a.category = 'in_store') AS in_store
        FROM redemption_allocations a JOIN wallet_transactions t ON t.id = a.tx_id JOIN credit_lots l ON l.credit_tx_id = a.credit_tx_id
        WHERE t.store_id = $1 AND t.created_at BETWEEN $3 AND $4 GROUP BY l.machine_id
      ), owed AS (
        SELECT o.machine_id, SUM(o.amount_cents) AS amount FROM outstanding o JOIN win_slips w ON w.id = o.slip_id
        WHERE o.store_id = $1 AND w.scanned_at BETWEEN $3 AND $4 GROUP BY o.machine_id
      )
-     SELECT m.number, m.name, COALESCE(r.cash_in, 0) AS "cashIn", COALESCE(r.match, 0) AS match, COALESCE(r.remote_in, 0) AS "remoteIn",
-            COALESCE(r.cash_in + r.match + r.remote_in, 0) AS "totalIn", COALESCE(r.total_out, 0) AS "totalOut",
-            COALESCE(r.remote_out, 0) AS "remoteOut", COALESCE(d.lottery, 0) AS lottery, COALESCE(d.gift_card, 0) AS "giftCard",
-            COALESCE(d.in_store, 0) AS "inStore", COALESCE(d.replay, 0) AS replay, COALESCE(o.amount, 0) AS "notRedeemed"
+     SELECT m.id AS "machineId", s.machine_id AS "remoteFromId", m.number, m.name,
+            COALESCE(r.cash_in, 0) AS "cashIn", COALESCE(r.match, 0) AS match, COALESCE(r.remote_in, 0) + COALESCE(e.remote_in, 0) AS "remoteIn",
+            COALESCE(r.cash_in + r.match + r.remote_in, 0) + COALESCE(e.remote_in, 0) AS "totalIn", COALESCE(r.total_out, 0) AS "totalOut",
+            COALESCE(r.remote_out, 0) AS "remoteOut", COALESCE(d.lottery, 0) + COALESCE(e.lottery, 0) AS lottery,
+            COALESCE(d.gift_card, 0) + COALESCE(e.gift_card, 0) AS "giftCard", COALESCE(d.in_store, 0) AS "inStore",
+            COALESCE(p.amount, 0) + COALESCE(e.replay, 0) AS replay, COALESCE(o.amount, 0) AS "notRedeemed"
      FROM machines m LEFT JOIN readings r ON r.machine_id = m.id LEFT JOIN redeemed d ON d.machine_id = m.id
+     LEFT JOIN edited e ON e.machine_id = m.id LEFT JOIN replayed p ON p.machine_id = m.id LEFT JOIN sources s ON s.for_machine_id = m.id
      LEFT JOIN owed o ON o.machine_id = m.id WHERE m.store_id = $1 ORDER BY m.number`, [storeId, type, from, to]);
   // Redemptions paid from promotions and corrections belong to no machine; without this row totals wouldn't match the dashboard.
   const other = await one<{ lottery: number; giftCard: number; inStore: number; replay: number }>(db,
@@ -302,7 +328,7 @@ export async function bookkeeping(db: Queryable, storeId: number, type: ReportTy
             COALESCE(SUM(a.amount_cents) FILTER (WHERE a.category = 'replay'), 0) AS replay
      FROM redemption_allocations a JOIN wallet_transactions t ON t.id = a.tx_id JOIN wallet_transactions c ON c.id = a.credit_tx_id
      WHERE t.store_id = $1 AND t.created_at BETWEEN $3 AND $4 AND c.slip_id IS NULL AND $2::text IS NOT NULL`, [storeId, type, from, to]);
-  const blank = Object.fromEntries(NUMBERS.map((k) => [k, 0])) as Omit<BookkeepingRow, "machine">;
+  const blank = { ...Object.fromEntries(NUMBERS.map((k) => [k, 0])), machineId: null, remoteFromId: null } as unknown as Omit<BookkeepingRow, "machine">;
   const list: BookkeepingRow[] = found.map(({ number, name, ...r }) => ({ machine: machineLabel({ number, name }), ...r }));
   if (other && Object.values(other).some((v) => v !== 0)) list.push({ ...blank, ...other, machine: "No machine" });
   const total: BookkeepingRow = { ...blank, machine: "Total" };

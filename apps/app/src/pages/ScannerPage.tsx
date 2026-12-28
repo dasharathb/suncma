@@ -1,7 +1,8 @@
-import { type DetectedReceipt, LOW_CONFIDENCE, type ReportType, type ScanDraft, type ScanSummary, formatMoney, instantToZoned, zonedToInstant } from "@suncma/shared";
+import { type DetectedReceipt, LOW_CONFIDENCE, type ReportType, type ScanDraft, type ScanPart, type ScanSummary, formatMoney, instantToZoned, zonedToInstant } from "@suncma/shared";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowDown, ArrowRight, ArrowUpRight, Camera, Check, CircleCheck, Layers, Plus, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowUpRight, Camera, Check, CircleCheck, Layers, LoaderCircle, Plus, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router";
 import { get, post, put } from "../api";
 import { LiveCamera, PhotoButton, type Viewfinder } from "../Camera";
 import { useAction, useFormat, useMe } from "../hooks";
@@ -25,16 +26,64 @@ const toLines = (d: DetectedReceipt): Line[] => d.readings.map((r) => ({
 const sum = (lines: Line[], cols: Column[]) => lines.reduce((s, l) => s + cols.reduce((t, c) => t + (l.values[c] ?? 0), 0), 0);
 const MONEY_IN: Column[] = ["cashIn", "match", "remoteIn"];
 
+/** Takes in what another photo added. Anything already typed, renumbered or removed by hand stays that way. */
+function mergeLines(lines: Line[], before: DetectedReceipt, after: DetectedReceipt): Line[] {
+  const old = new Map(toLines(before).map((l) => [l.number, l]));
+  const fresh = new Map(toLines(after).map((l) => [l.number, l]));
+  const kept = lines.map((l) => {
+    const was = old.get(l.number), now = fresh.get(l.number);
+    if (!now) return l;
+    const values = { ...l.values }, unsure = new Set(l.unsure);
+    for (const [c] of COLUMNS) {
+      const untouched = was && l.values[c] === was.values[c] && l.unsure.has(c) === was.unsure.has(c);
+      if (!untouched && l.values[c] !== null) continue;
+      values[c] = now.values[c];
+      if (now.unsure.has(c)) unsure.add(c); else unsure.delete(c);
+    }
+    return { ...l, values, unsure };
+  });
+  const added = [...fresh.values()].filter((l) => !old.has(l.number) && !lines.some((x) => x.number === l.number));
+  return [...kept, ...added].sort((a, b) => Number(a.number) - Number(b.number));
+}
+
+/** "part" when the figures show something is missing, "unknown" when no printed total was found to compare with. */
+function coverage(d: DetectedReceipt, lines: Line[]): "whole" | "part" | "unknown" {
+  if (!lines.length || lines.some((l) => Object.values(l.values).some((v) => v === null))) return "part";
+  if (d.printedTotalCents === null) return "unknown";
+  return d.printedTotalCents > sum(lines, ["totalOut"]) ? "part" : "whole";
+}
+
 export function ScannerPage() {
   const f = useFormat();
   const me = useMe();
   const [draft, setDraft] = useState<ScanDraft | null>(null);
   const [review, setReview] = useState<Review | null>(null);
   const [saved, setSaved] = useState<Review | null>(null);
-  const [photo, setPhoto] = useState<string | null>(null);
-  useEffect(() => () => { if (photo) URL.revokeObjectURL(photo); }, [photo]);
+  const [photos, setPhotos] = useState<string[]>([]); // top to bottom
+  const [pending, setPending] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const urls = useRef<string[]>([]);
+  const forget = useCallback(() => { urls.current.forEach((u) => URL.revokeObjectURL(u)); urls.current = []; }, []);
+  useEffect(() => forget, [forget]);
+  const preview = (p: Blob) => {
+    const url = URL.createObjectURL(p);
+    urls.current.push(url);
+    setPending(url);
+    return url;
+  };
 
-  const read = useAction((p: Blob) => { setPhoto(URL.createObjectURL(p)); return post<ScanDraft>("/scans", p); }, (d) => {
+  const add = useAction(async (p: Blob) => { const url = preview(p); return { url, part: await post<ScanPart>(`/scans/${draft!.id}/parts`, p) }; }, ({ url, part }) => {
+    const before = draft!.detected, after = part.detected;
+    setPhotos(part.above ? [url, ...photos] : [...photos, url]);
+    setReview((r) => r && {
+      ...r, lines: mergeLines(r.lines, before, after), kind: r.kind === before.kind ? after.kind : r.kind,
+      reportedAt: !before.printedAt && after.printedAt && step === "detected" ? reportTime(after.printedAt) : r.reportedAt,
+    });
+    setDraft({ ...draft!, detected: after });
+    setAdding(false);
+  });
+  const read = useAction(async (p: Blob) => { const url = preview(p); return { url, d: await post<ScanDraft>("/scans", p) }; }, ({ url, d }) => {
+    setPhotos([url]);
     setDraft(d);
     setReview({ id: d.id, kind: d.detected.kind, reportedAt: reportTime(d.detected.printedAt), lines: toLines(d.detected) });
   });
@@ -48,34 +97,46 @@ export function ScannerPage() {
     return local >= instantToZoned(me.period.openedAt, f.timeZone) && local <= now ? local : now;
   };
   const [step, setStep] = useState<"detected" | "review">("detected");
-  const restart = () => { setDraft(null); setReview(null); setSaved(null); setPhoto(null); setStep("detected"); read.reset(); };
+  const restart = () => { setDraft(null); setReview(null); setSaved(null); setPhotos([]); setPending(null); setAdding(false); setStep("detected"); read.reset(); add.reset(); forget(); };
+  const addMore = () => { add.reset(); setAdding(true); };
 
   if (!me.period) return <><PageHead eyebrow="RECEIPT SCANNER" title="Scan receipt" sub="Capture a receipt from the master unit." /><Notice kind="warn">No period is open. Open the next period from Home before scanning its report.</Notice></>;
   if (saved) return <Saved r={saved} onNext={restart} />;
-  if (!draft || !review) return <Capture busy={read.isPending} error={read.error} photo={photo} onPhoto={(p) => read.mutate(p)} />;
-  if (step === "detected") return <Detected d={draft.detected} r={review} photo={photo} onRetake={restart} onContinue={() => setStep("review")} />;
-  return <ReviewStep d={draft} r={review} setR={setReview} photo={photo} onRetake={restart} onSaved={() => setSaved(review)} />;
+  if (!draft || !review) return <Capture key="first" busy={read.isPending} error={read.error} photo={pending} onPhoto={(p) => read.mutate(p)} />;
+  if (adding) return <Capture key="more" after={draft.detected.readings.at(-1)?.number ?? 0} busy={add.isPending} error={add.error} photo={pending} onPhoto={(p) => add.mutate(p)} onBack={() => setAdding(false)} />;
+  if (step === "detected") return <Detected d={draft.detected} r={review} photos={photos} onRetake={restart} onAdd={addMore} onContinue={() => setStep("review")} />;
+  return <ReviewStep d={draft} r={review} setR={setReview} photos={photos} onRetake={restart} onAdd={addMore} onSaved={() => setSaved(review)} />;
 }
 
-const Photo = ({ src }: { src: string | null }) => (src ? <div className="scan-photo"><img src={src} alt="The scanned receipt" /></div> : null);
+const Photos = ({ all }: { all: string[] }) => (
+  <div className="scan-photo">{all.map((src, i) => <img key={src} src={src} alt={all.length > 1 ? `The scanned receipt, part ${i + 1} of ${all.length}` : "The scanned receipt"} />)}</div>
+);
 
-function Capture({ busy, error, photo, onPhoto }: { busy: boolean; error: Error | null; photo: string | null; onPhoto: (p: Blob) => void }) {
+/** With `after` and `onBack` it takes the next part of a receipt whose last machine so far was `after`. */
+function Capture({ busy, error, photo, after, onPhoto, onBack }: {
+  busy: boolean; error: Error | null; photo: string | null; after?: number; onPhoto: (p: Blob) => void; onBack?: () => void;
+}) {
+  const navigate = useNavigate();
   const finder = useRef<Viewfinder>(null);
   const [ready, setReady] = useState(false);
   const onReady = useCallback((r: boolean) => setReady(r), []);
   return (
-    <>
-      <PageHead eyebrow="RECEIPT SCANNER" title="Scan receipt" sub="Capture a receipt from the master unit." />
-      <div className="cols">
-        {busy ? <div className="reading"><Photo src={photo} /><Notice>Reading the receipt. This takes a few seconds.</Notice></div> : <LiveCamera ref={finder} onReady={onReady} />}
-        <div className="stack">
-          <Card title="Image tips"><ul className="tips">{["Use a clear, well-lit receipt", "Keep the whole receipt in the frame", "Avoid shadows and blur", "Use a flat surface"].map((t) => <li key={t}><Check size={16} />{t}</li>)}</ul></Card>
+    <div className={onBack ? "capture more" : "capture"}>
+      {busy
+        ? <div className="finder"><img src={photo ?? ""} alt="The photo being read" /><div className="reading" role="status"><LoaderCircle size={18} className="spin" />Reading the receipt. This takes a few seconds.</div></div>
+        : <LiveCamera ref={finder} onReady={onReady} />}
+      <div className="capture-side">
+        {onBack
+          ? <PageHead eyebrow="RECEIPT SCANNER" title="Add remaining receipt" sub={after ? `Start from machine ${after}, the last one read. Overlap is fine.` : "Capture the part that is missing."}><Button icon={X} disabled={busy} onClick={onBack}>Back</Button></PageHead>
+          : <PageHead eyebrow="RECEIPT SCANNER" title="Scan receipt" sub="Capture a receipt from the master unit."><Button icon={X} className="overlay-only" onClick={() => navigate("/")}>Close</Button></PageHead>}
+        <Card title="Image tips"><ul className="tips">{["Use a clear, well-lit receipt", "Long receipt? Capture it in parts", "Avoid shadows and blur", "Use a flat surface"].map((t) => <li key={t}><Check size={16} />{t}</li>)}</ul></Card>
+        <div className="capture-actions">
           <ErrorNotice error={error} />
           <Button kind="primary" className="full tall" icon={Camera} disabled={!ready} busy={busy} onClick={async () => { const p = await finder.current?.capture(); if (p) onPhoto(p); }}>Capture receipt</Button>
           {!busy && <PhotoButton camera={false} maxSide={4000} onPhoto={onPhoto}>Upload image</PhotoButton>}
         </div>
       </div>
-    </>
+    </div>
   );
 }
 
@@ -86,26 +147,35 @@ const Totals = ({ lines }: { lines: Line[] }) => (
   </div>
 );
 
-function Detected({ d, r, photo, onRetake, onContinue }: { d: DetectedReceipt; r: Review; photo: string | null; onRetake: () => void; onContinue: () => void }) {
+function Detected({ d, r, photos, onRetake, onAdd, onContinue }: { d: DetectedReceipt; r: Review; photos: string[]; onRetake: () => void; onAdd: () => void; onContinue: () => void }) {
+  const covers = coverage(d, r.lines);
+  const out = sum(r.lines, ["totalOut"]);
   return (
     <>
-      <PageHead eyebrow="RECEIPT SCANNER" title="Receipt detected" sub="The receipt was read and the report identified."><Button onClick={onRetake}>Retake</Button></PageHead>
+      <PageHead eyebrow="RECEIPT SCANNER" title={r.lines.length ? "Receipt detected" : "No machine totals yet"} sub={r.lines.length ? "The receipt was read and the report identified." : "Add the part of the receipt that lists the machines, or retake."}><Button onClick={onRetake}>Retake</Button><Button kind={covers === "whole" ? "plain" : "primary"} icon={Plus} onClick={onAdd}>Add remaining receipt</Button></PageHead>
       <div className="cols scan">
-        <Photo src={photo} />
+        <Photos all={photos} />
         <Card title={KINDS[d.kind]} action={<Pill tone={d.confidence >= LOW_CONFIDENCE ? "good" : "warn"}>{d.confidence}% sure of the title</Pill>}>
           <Rows>
             <Row label="Saves to">{KINDS[d.kind]}</Row><Row label="Machines">{d.readings.length}</Row>
             <Row label="Printed on the receipt">{d.printedAt ?? "Not readable"}</Row>{d.serial && <Row label="Serial" mono>{d.serial}</Row>}
           </Rows>
           <Totals lines={r.lines} />
-          <Button kind="primary" className="full" icon={ArrowRight} onClick={onContinue}>Continue to review</Button>
+          {covers === "part" && <Notice kind="warn">{!r.lines.length
+            ? "No machine could be read in this photo. If it is only the top of the receipt, add the remaining part. If it is blurred or far away, retake it closer."
+            : d.printedTotalCents !== null && d.printedTotalCents > out
+            ? `The receipt prints ${formatMoney(d.printedTotalCents)} as the total paid, and ${formatMoney(d.printedTotalCents - out)} of it is not in the photo yet. If the receipt continues, add the remaining part.`
+            : "Some amounts could not be read. If the receipt continues, add the remaining part."}</Notice>}
+          {covers === "unknown" && <Notice kind="warn">The printed total was not found, so check that every machine is here. If part of the receipt is missing, add it.</Notice>}
+
+          <Button kind={covers === "whole" ? "primary" : "plain"} className="full" icon={ArrowRight} onClick={onContinue}>Continue to review</Button>
         </Card>
       </div>
     </>
   );
 }
 
-function ReviewStep({ d, r, setR, photo, onRetake, onSaved }: { d: ScanDraft; r: Review; setR: (r: Review) => void; photo: string | null; onRetake: () => void; onSaved: () => void }) {
+function ReviewStep({ d, r, setR, photos, onRetake, onAdd, onSaved }: { d: ScanDraft; r: Review; setR: (r: Review) => void; photos: string[]; onRetake: () => void; onAdd: () => void; onSaved: () => void }) {
   const f = useFormat();
   const edit = (key: number, change: (l: Line) => Line) => setR({ ...r, lines: r.lines.map((l) => (l.key === key ? change(l) : l)) });
   // Extra columns only appear when the receipt has them.
@@ -124,9 +194,9 @@ function ReviewStep({ d, r, setR, photo, onRetake, onSaved }: { d: ScanDraft; r:
   }), onSaved);
   return (
     <>
-      <PageHead eyebrow="RECEIPT SCANNER" title="Review extracted data" sub="Check and confirm the details before saving."><Button onClick={onRetake}>Retake</Button></PageHead>
+      <PageHead eyebrow="RECEIPT SCANNER" title="Review extracted data" sub="Check and confirm the details before saving."><Button onClick={onRetake}>Retake</Button><Button icon={Plus} onClick={onAdd}>Add remaining receipt</Button></PageHead>
       <div className="cols scan">
-        <Photo src={photo} />
+        <Photos all={photos} />
         <Card>
           <div className="grid2">
             <SelectField label="Report type" value={r.kind} onValue={(kind) => setR({ ...r, kind })} options={KINDS} />

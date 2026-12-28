@@ -40,6 +40,19 @@ export async function normalisePhoto(input: Buffer): Promise<Buffer> {
   }
 }
 
+/** Joins two photos of one receipt into a single picture, one under the other. */
+export function joinPhotos(top: Buffer, bottom: Buffer): Promise<Buffer> {
+  return inTurn(async () => {
+    const sizes = [await sharp(top).metadata(), await sharp(bottom).metadata()];
+    const ratio = sizes.reduce((sum, s) => sum + s.height / s.width, 0);
+    const width = Math.floor(Math.min(1600, ...sizes.map((s) => s.width), 12_000 / ratio)); // keeps many parts within a safe size
+    const a = await sharp(top).resize({ width }).jpeg({ quality: 90 }).toBuffer({ resolveWithObject: true });
+    const b = await sharp(bottom).resize({ width }).jpeg({ quality: 90 }).toBuffer({ resolveWithObject: true });
+    return sharp({ create: { width, height: a.info.height + b.info.height, channels: 3, background: "#000" } })
+      .composite([{ input: a.data, left: 0, top: 0 }, { input: b.data, left: 0, top: a.info.height }]).jpeg({ quality: 82 }).toBuffer();
+  });
+}
+
 export async function readLines(photo: Buffer): Promise<OcrLine[]> {
   let result;
   try {

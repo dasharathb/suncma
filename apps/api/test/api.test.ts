@@ -30,6 +30,53 @@ describe("demo data matches the screen designs", () => {
     expect(activity.transactions[0]).toMatchObject({ receipt: "R-0072", type: "Split debit", amountCents: -7000, balanceAfterCents: 0 });
   });
 
+  test("report corrections", async () => {
+    const range = { type: "bookkeeping", from: (await h.call("GET", "/me")).body.period.openedAt, to: new Date(Date.now() + 60_000).toISOString() };
+    const report = async (type = "bookkeeping") => (await h.call("GET", `/reports/bookkeeping?type=${type}&from=${range.from}&to=${range.to}`)).body;
+    const before = await report();
+    const [atlas, nova, orbit] = before.rows;
+    const save = (body: object, call = h.call) => call("PUT", "/reports/bookkeeping", { ...range, ...body });
+    const edit = (machineId: number, field: string, was: number, now: number, remoteFromId?: number | null, call = h.call) =>
+      save({ machineId, was: { [field]: was }, now: { [field]: now }, remoteFromId }, call);
+    const now = async (i: number) => (await report()).rows[i];
+
+    expect((await edit(atlas.machineId, "lottery", atlas.lottery, 1234)).status).toBe(200);
+    expect((await edit(atlas.machineId, "giftCard", atlas.giftCard, 500)).status).toBe(200);
+    expect(await now(0)).toMatchObject({ lottery: 1234, giftCard: 500 });
+    expect((await edit(atlas.machineId, "lottery", atlas.lottery, 1)).body.error.code).toBe("figure_changed");
+
+    // The remote in shows up as the chosen machine's replay, replacing the wallet figure, and adds up over machines.
+    expect(nova.replay).toBeGreaterThan(0);
+    await edit(atlas.machineId, "remoteIn", 0, 5000, nova.machineId);
+    expect(await now(0)).toMatchObject({ remoteIn: 5000, totalIn: atlas.totalIn + 5000, remoteFromId: nova.machineId });
+    expect((await now(1)).replay).toBe(5000);
+    await edit(orbit.machineId, "remoteIn", 0, 2000, nova.machineId);
+    expect((await now(1)).replay).toBe(7000);
+    // A row is saved whole or not at all, and changing something else leaves the link alone.
+    const stale = await save({ machineId: orbit.machineId, was: { giftCard: orbit.giftCard, lottery: 1 }, now: { giftCard: 900, lottery: 2 } });
+    expect(stale.body.error.code).toBe("figure_changed");
+    expect((await now(2)).giftCard).toBe(orbit.giftCard);
+    await save({ machineId: orbit.machineId, was: { giftCard: orbit.giftCard, lottery: orbit.lottery }, now: { giftCard: 900, lottery: 800 } });
+    expect(await now(2)).toMatchObject({ giftCard: 900, lottery: 800, remoteIn: 2000, remoteFromId: nova.machineId });
+    // Choosing another machine moves it; clearing everything brings the wallet figure back.
+    await edit(orbit.machineId, "remoteIn", 2000, 2000, orbit.machineId);
+    expect([(await now(1)).replay, (await now(2)).replay]).toEqual([5000, 2000]);
+    await edit(atlas.machineId, "remoteIn", 5000, 0, null);
+    expect(await now(0)).toMatchObject({ remoteIn: 0, remoteFromId: null });
+    expect((await now(1)).replay).toBe(nova.replay);
+    await edit(nova.machineId, "replay", nova.replay, 100);
+    expect((await now(1)).replay).toBe(100);
+
+    const after = await report();
+    expect(after.total.lottery).toBe(before.total.lottery - atlas.lottery + 1234 - orbit.lottery + 800);
+    expect((await report("dailies")).rows[0].giftCard).toBe(atlas.giftCard);
+    expect(await owedMatches(h.db)).toBe(true);
+    expect((await edit(atlas.machineId, "lottery", 1234, 0, null, await h.as("sam"))).status).toBe(403);
+    expect((await edit(999999, "lottery", 0, 5)).status).toBe(404);
+    expect((await edit(atlas.machineId, "remoteIn", 0, 5, 999999)).status).toBe(404);
+    expect((await now(0)).remoteIn).toBe(0); // the failed edit left nothing behind
+  });
+
   test("bookkeeping totals", async () => {
     const me = (await h.call("GET", "/me")).body;
     const { rows: list, total } = (await h.call("GET", `/reports/bookkeeping?from=${me.period.openedAt}&to=${new Date().toISOString()}`)).body;

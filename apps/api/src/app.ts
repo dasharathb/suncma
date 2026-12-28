@@ -4,18 +4,19 @@ import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
 import fastifyStatic from "@fastify/static";
 import {
-  AdjustBody, CheckInBody, ClosePeriodBody, CreditBody, DebitBody, LoginBody, OpenPeriodBody, PlayerBody, PlayerStatusBody,
-  REPORT_TYPES, ReverseBody, SaveScanBody, type ScanDraft, VoidBody, WinSlipBody,
+  AdjustBody, CheckInBody, ClosePeriodBody, CreditBody, DebitBody, type DetectedReceipt, LoginBody, OpenPeriodBody, PlayerBody, PlayerStatusBody,
+  REPORT_TYPES, ReportEditBody, ReverseBody, SaveScanBody, type ScanDraft, type ScanPart, VoidBody, WinSlipBody,
 } from "@suncma/shared";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import { authenticate, checkPin, hashSecret, login, logout, requireManager, type Staff } from "./auth.ts";
-import { type Db, one, rows } from "./db.ts";
-import { AppError, badRequest, notFound } from "./errors.ts";
+import { type Db, one, type Queryable, rows, transaction } from "./db.ts";
+import { AppError, badRequest, conflict, notFound } from "./errors.ts";
 import * as ledger from "./ledger.ts";
-import { normalisePhoto, readLines, stopOcr } from "./ocr.ts";
+import { joinPhotos, normalisePhoto, readLines, stopOcr } from "./ocr.ts";
 import * as q from "./queries.ts";
-import { parseReceipt, parseSlip } from "./receipt.ts";
+import { addPart, isReceipt, parseReceipt, parseSlip } from "./receipt.ts";
+import { editReport } from "./report-edits.ts";
 
 declare module "fastify" {
   interface FastifyRequest { staff: Staff }
@@ -187,18 +188,48 @@ export async function buildApp(db: Db, opts: { webDir?: string; corsOrigins?: st
       if (f.from > f.to) throw badRequest("The start must be before the end");
       return q.bookkeeping(db, req.staff.storeId, f.type, f.from, f.to);
     });
+    r.put("/reports/bookkeeping", async (req) => {
+      requireManager(req.staff);
+      await editReport(ctx(req.staff), ReportEditBody.parse(req.body));
+      return ok;
+    });
     r.get("/scans", (req) => q.scanList(db, req.staff.storeId, { limit: 10 }));
     r.post("/scans", async (req): Promise<ScanDraft> => {
       const image = await normalisePhoto(photo(req.body));
       const detected = parseReceipt(await readLines(image));
-      if (!detected.readings.length)
-        throw badRequest("No machine totals were found. Retake the photo with the whole receipt flat and in frame.", "nothing_found");
+      // The top of a long receipt is fine without machines, because the rest can still be added.
+      if (!isReceipt(detected))
+        throw badRequest("No receipt was found in this photo. Retake it closer, with the receipt flat, well lit and in frame.", "nothing_found");
       const { storeId } = req.staff;
       const scan = await one<{ id: number }>(db,
         `INSERT INTO scans (store_id, kind, detected, image, image_type, created_by, created_at)
          VALUES ($1,$2,$3,$4,'image/jpeg',$5,now()) RETURNING id`, [storeId, detected.kind, JSON.stringify(detected), image, req.staff.id]);
       const known = await rows<{ number: number }>(db, "SELECT number FROM machines WHERE store_id = $1", [storeId]);
       return { id: scan!.id, detected, knownMachines: known.map((m) => m.number) };
+    });
+    // The next piece of a receipt that didn't fit in one photo.
+    r.post("/scans/:id/parts", async (req): Promise<ScanPart> => {
+      const { id } = Id.parse(req.params);
+      const { storeId } = req.staff;
+      const draft = async (from: Queryable, lock = "") => {
+        const s = await one<{ status: string; detected: DetectedReceipt; image: Buffer }>(from,
+          `SELECT status, detected, image FROM scans WHERE id = $1 AND store_id = $2 ${lock}`, [id, storeId]);
+        if (!s) throw notFound("That scan");
+        if (s.status === "saved") throw conflict("This receipt has already been saved", "scan_saved");
+        return s;
+      };
+      await draft(db); // no point reading the photo if it can't be added
+      const image = await normalisePhoto(photo(req.body));
+      const lines = await readLines(image);
+      return transaction(db, async (tx) => {
+        const scan = await draft(tx, "FOR UPDATE");
+        const added = addPart(scan.detected, lines);
+        if (!added) throw badRequest("No machine totals were found in this photo. Retake the remaining part, flat and in frame.", "nothing_found");
+        const joined = added.above ? await joinPhotos(image, scan.image) : await joinPhotos(scan.image, image);
+        await rows(tx, "UPDATE scans SET kind = $2, detected = $3, image = $4 WHERE id = $1",
+          [id, added.detected.kind, JSON.stringify(added.detected), joined]);
+        return added;
+      });
     });
     r.put("/scans/:id", async (req) => {
       const { id } = Id.parse(req.params);

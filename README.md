@@ -48,12 +48,12 @@ Installed apps share receipts and reports instead of printing, because they have
 
 ## Layout
 
-| Folder | What is in it |
-| --- | --- |
-| `apps/api` | Node.js, Fastify, PostgreSQL. `src/ledger.ts` holds every write that moves money; `src/queries.ts` builds what screens show; `src/ocr.ts` and `src/receipt.ts` read receipts |
-| `apps/app` | React, Vite, TanStack Query, Capacitor (`android/`, `ios/`) |
-| `packages/shared` | Request validation (zod), response types and money formatting used by both |
-| `e2e` | Playwright tests that click through every flow |
+| Folder            | What is in it                                                                                                                                                                |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/api`        | Node.js, Fastify, PostgreSQL. `src/ledger.ts` holds every write that moves money; `src/queries.ts` builds what screens show; `src/ocr.ts` and `src/receipt.ts` read receipts |
+| `apps/app`        | React, Vite, TanStack Query, Capacitor (`android/`, `ios/`)                                                                                                                  |
+| `packages/shared` | Request validation (zod), response types and money formatting used by both                                                                                                   |
+| `e2e`             | Playwright tests that click through every flow                                                                                                                               |
 
 ## How the money works
 
@@ -65,6 +65,7 @@ These rules were worked out from the figures in the screen designs.
 - **Nothing is edited.** Mistakes are reversed with a new entry, and the database refuses changes to posted rows. A credit can only be reversed while none of it has been spent.
 - **Posting twice is safe.** Each posting carries a key, so a retry after a dropped connection returns the first result.
 - **A saved bookkeeping scan sets a machine's totals for the period** and replaces earlier scans of that machine. This assumes the master unit is cleared when a period closes. Dailies are kept as a separate report.
+- **Report corrections stay in the report.** Managers can type over remote in, lottery, gift cards and replay. Wallets, the drawer and the dashboard don't change, and each correction is kept with who made it. A remote in linked to a machine becomes that machine's replay for the period, in place of the wallet's figure, because it is the same money.
 - **PIN approval** is the signed-in person's own PIN. Five wrong tries lock it for five minutes. Debits and credits without a slip need it.
 - **Managers only:** closing and opening periods, reversals, voiding slips, blocking cards.
 

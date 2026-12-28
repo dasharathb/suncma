@@ -15,7 +15,7 @@ interface TxRow {
   id: number; player_id: number; period_id: number; kind: string; amount_cents: number; slip_id: number | null; receipt_no: number;
 }
 
-function locked<T>(ctx: Ctx, fn: (tx: Tx) => Promise<T>): Promise<T> {
+export function locked<T>(ctx: Ctx, fn: (tx: Tx) => Promise<T>): Promise<T> {
   return transaction(ctx.db, async (tx) => {
     await tx.query("SELECT 1 FROM stores WHERE id = $1 FOR UPDATE", [ctx.staff.storeId]);
     return fn(tx);

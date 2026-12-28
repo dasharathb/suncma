@@ -153,7 +153,22 @@ export interface Activity { period: PeriodRef | null; transactions: Transaction[
 
 export const REPORT_TYPES = ["bookkeeping", "dailies"] as const;
 export type ReportType = (typeof REPORT_TYPES)[number];
+const reportFigures = z.object({ remoteIn: cents, lottery: cents, giftCard: cents, replay: cents });
+export type ReportFigures = z.output<typeof reportFigures>;
+export const ReportEditBody = z.object({
+  type: z.enum(REPORT_TYPES), from: z.iso.datetime({ offset: true }), to: z.iso.datetime({ offset: true }), machineId: id,
+  /** What the person saw before typing, so a figure that moved meanwhile isn't overwritten blindly. */
+  was: z.object({ remoteIn: z.number().int(), lottery: z.number().int(), giftCard: z.number().int(), replay: z.number().int() }).partial(),
+  /** Only the figures that were changed. */
+  now: reportFigures.partial(),
+  /** The machine the remote in came from, null for none. Left out when it wasn't changed. */
+  remoteFromId: id.nullish(),
+});
 export interface BookkeepingRow {
+  /** Null on the total and on redemptions that belong to no machine. */
+  machineId: number | null;
+  /** The machine this row's remote in was taken from, when somebody chose one. */
+  remoteFromId: number | null;
   machine: string; cashIn: number; match: number; remoteIn: number; totalIn: number; totalOut: number; remoteOut: number;
   lottery: number; giftCard: number; inStore: number; replay: number; notRedeemed: number;
 }
@@ -169,6 +184,8 @@ export interface DetectedReceipt {
   printedTotalCents: number | null; readings: DetectedReading[];
 }
 export interface ScanDraft { id: number; detected: DetectedReceipt; knownMachines: number[] }
+/** The draft after another photo of the same receipt was added. `above` when that photo is the top part. */
+export interface ScanPart { detected: DetectedReceipt; above: boolean }
 export interface ScanSummary {
   id: number; reference: string; kind: ReportType; reportedAt: string; machines: number; totalInCents: number; totalOutCents: number;
 }
